@@ -12,6 +12,7 @@ Features:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import re
@@ -99,6 +100,46 @@ class FrameExtractor:
         if self._ffmpeg_bin:
             return shutil.which(self._ffmpeg_bin)
         return shutil.which("ffmpeg")
+
+    async def video_duration(self, media_path: Path, timeout_seconds: float) -> float | None:
+        """Read the video track duration, including for older journal entries.
+
+        A container can outlast its video track, for example when audio has a
+        later timestamp. Only use a track duration when its timeline starts at
+        the container origin; otherwise the planner cannot safely represent it.
+        """
+        binary = await asyncio.to_thread(shutil.which, "ffprobe")
+        if not binary:
+            return None
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                binary, "-v", "error", "-select_streams", "v:0", "-show_entries",
+                "stream=duration,start_time:format=start_time", "-of", "json", str(media_path),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=min(timeout_seconds, 3.0))
+            if proc.returncode:
+                return None
+            data = json.loads(stdout)
+            stream = data["streams"][0]
+            duration = float(stream["duration"])
+            start = float(stream["start_time"])
+            origin = float(data["format"]["start_time"])
+            if not all(math.isfinite(x) for x in (duration, start, origin)):
+                return None
+            if duration <= 0 or abs(start - origin) > 0.1:
+                return None
+            return duration
+        except (OSError, ValueError, TypeError, KeyError, IndexError, TimeoutError):
+            return None
+        finally:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
 
     async def extract_from_path(
         self,

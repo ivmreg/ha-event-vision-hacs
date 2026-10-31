@@ -86,6 +86,17 @@ from .store import AnalysisJobStore
 _LOGGER = logging.getLogger(__name__)
 
 
+class _SamplingMedia:
+    """View of a media item with a verified duration for frame planning."""
+
+    def __init__(self, item: Any, duration: float) -> None:
+        self._item = item
+        self.duration = duration
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._item, name)
+
+
 async def _settled_operation(operation: Awaitable[Any]) -> Any:
     """Keep ownership until a critical asynchronous mutation physically settles.
 
@@ -728,12 +739,11 @@ class AnalysisWorker:
                 return
 
             # 5. Plan frame sampling across media items
-            planned_anchors = plan_event_sampling(
-                media_items=available_media,
+            planned_anchors = await self._plan_event_sampling(
+                event=event,
                 policy=job_policy,
                 max_frames=job_max_frames,
-                event_start_at=event.start_at,
-                source_events=event.source_events,
+                extraction_timeout=job_extraction_timeout,
             )
 
             # Group planned anchors by media_id
@@ -1081,6 +1091,40 @@ class AnalysisWorker:
                         sanitize_error_code(post_err),
                     )
 
+    async def _plan_event_sampling(
+        self, event: Any, max_frames: int, policy: str, extraction_timeout: float,
+    ) -> list[Any]:
+        """Plan against video-track durations without modifying journal metadata."""
+        media = [m for m in getattr(event, "media", ()) if getattr(m, "available", True)]
+        options = {
+            "policy": policy,
+            "max_frames": max_frames,
+            "event_start_at": getattr(event, "start_at", None),
+            "source_events": getattr(event, "source_events", ()),
+        }
+        initial = plan_event_sampling(media_items=media, **options)
+        selected = {anchor.media_id for anchor in initial}
+        adjusted = []
+        for item in media:
+            if item.id not in selected or getattr(item, "kind", None) != "video":
+                adjusted.append(item)
+                continue
+            try:
+                path = await self._rec_api.resolve_media(event.event_id, item.id)
+                duration = await self._extractor.video_duration(path, extraction_timeout)
+                stored = getattr(item, "duration", None)
+                if duration is not None and (
+                    not isinstance(stored, (int, float))
+                    or not math.isfinite(stored)
+                    or stored <= 0
+                    or duration < stored
+                ):
+                    item = _SamplingMedia(item, duration)
+            except Exception as err:
+                _LOGGER.debug("Video duration probe unavailable: %s", sanitize_error_code(err))
+            adjusted.append(item)
+        return plan_event_sampling(media_items=adjusted, **options)
+
     async def _extract_frames_for_event(
         self,
         event: Any,
@@ -1102,12 +1146,11 @@ class AnalysisWorker:
         planned_anchors = (
             planned_anchors
             if planned_anchors is not None
-            else plan_event_sampling(
-                media_items=available_media,
+            else await self._plan_event_sampling(
+                event=event,
                 policy=policy,
                 max_frames=max_frames,
-                event_start_at=getattr(event, "start_at", None),
-                source_events=getattr(event, "source_events", ()),
+                extraction_timeout=extraction_timeout,
             )
         )
         if not planned_anchors:
