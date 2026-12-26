@@ -74,6 +74,7 @@ class VisionCoordinator:
         fusion_max_frames: int = DEFAULT_FUSION_MAX_FRAMES,
         fusion_prompt_instructions: str | None = None,
         fusion_job_deadline: float = DEFAULT_FUSION_JOB_DEADLINE,
+        source_overrides: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         self.job_store = job_store
         self.fusion_job_store = fusion_job_store
@@ -99,6 +100,11 @@ class VisionCoordinator:
         )
         self.fusion_prompt_instructions = fusion_prompt_instructions or ""
         self.fusion_job_deadline = float(fusion_job_deadline)
+        self.source_overrides: dict[str, dict[str, Any]] = {
+            str(k).strip(): dict(v)
+            for k, v in (source_overrides or {}).items()
+            if str(k).strip() and isinstance(v, dict)
+        }
 
         self._unsub_recording: Any = None
         self._unsub_incidents: Any = None
@@ -115,6 +121,67 @@ class VisionCoordinator:
 
     def _get_incident_lock(self, incident_id: str) -> asyncio.Lock:
         return self.worker.incident_lock(incident_id)
+
+    def _effective_source_settings(
+        self, source_id: str | None
+    ) -> tuple[bool, str, str | None, int]:
+        """Resolve (auto_analyze, model, prompt_instructions, max_frames) for a source."""
+        override = self.source_overrides.get(source_id or "") if source_id else None
+        if not override:
+            return self.auto_analyze, self.model, self.prompt_instructions, self.max_frames
+
+        eff_auto = (
+            self.auto_analyze and bool(override["auto_analyze"])
+            if "auto_analyze" in override and override["auto_analyze"] is not None
+            else self.auto_analyze
+        )
+        raw_model = override.get("model")
+        eff_model = (
+            str(raw_model).strip()
+            if isinstance(raw_model, str) and raw_model.strip()
+            else self.model
+        )
+        raw_prompt = override.get("prompt_instructions")
+        eff_prompt = (
+            str(raw_prompt).strip()
+            if isinstance(raw_prompt, str) and raw_prompt.strip()
+            else self.prompt_instructions
+        )
+        raw_frames = override.get("max_frames")
+        if raw_frames is not None and not isinstance(raw_frames, bool):
+            try:
+                eff_frames = max(MIN_FRAMES, min(int(raw_frames), MAX_FRAMES_BUDGET))
+            except (TypeError, ValueError):
+                eff_frames = self.max_frames
+        else:
+            eff_frames = self.max_frames
+        return eff_auto, eff_model, eff_prompt, eff_frames
+
+    def _event_profile_for_source(
+        self, source_id: str | None, *, activity_details_version: int = 1
+    ) -> tuple[str, str]:
+        """Return (profile_digest, profile_payload) resolved for source_id."""
+        _, model, instructions, max_frames = self._effective_source_settings(source_id)
+        payload = build_job_payload(
+            model=model,
+            instructions=instructions,
+            max_frames=max_frames,
+            sampling_policy=self.sampling_policy,
+            base_prompt=GENERIC_MEDIA_PROMPT,
+            job_deadline=self.job_deadline,
+            provider_timeout=self.provider_timeout,
+            extraction_timeout=self.extraction_timeout,
+            max_attempts=self.max_attempts,
+            activity_details_version=activity_details_version,
+        )
+        digest = compute_profile_digest(
+            model=model,
+            instructions=instructions,
+            max_frames=max_frames,
+            sampling_policy=self.sampling_policy,
+            activity_details_version=activity_details_version,
+        )
+        return digest, canonical_profile_json(payload)
 
     @property
     def profile_payload(self) -> str:
@@ -287,7 +354,6 @@ class VisionCoordinator:
             return 0
         enqueued_count = 0
         cursor = None
-        digest = self.profile_digest
         res_ttl = derive_reservation_ttl(self.job_deadline)
 
         while True:
@@ -303,6 +369,9 @@ class VisionCoordinator:
 
                     event = await self.rec_api.get_event(event_id)
                     if not event or event.media_revision != media_rev:
+                        continue
+                    eff_auto, _, _, _ = self._effective_source_settings(event.source_id)
+                    if not eff_auto:
                         continue
                     ann = event.annotations.get(ANNOTATION_NAMESPACE, {})
                     if (
@@ -321,13 +390,14 @@ class VisionCoordinator:
                     if ann_gen is None:
                         continue
 
+                    ev_digest, ev_payload = self._event_profile_for_source(event.source_id)
                     _, enqueued = await self.job_store.enqueue_job(
                         event_id=event_id,
                         media_revision=media_rev,
-                        profile_digest=digest,
+                        profile_digest=ev_digest,
                         is_manual=False,
                         annotation_generation=ann_gen,
-                        profile_payload=self.profile_payload,
+                        profile_payload=ev_payload,
                     )
                     if enqueued:
                         enqueued_count += 1
@@ -357,8 +427,9 @@ class VisionCoordinator:
             async with self._get_event_lock(event_id):
                 event = await self.rec_api.get_event(event_id)
                 if event and event.capture_state in ("ready", "partial"):
+                    eff_auto, _, _, _ = self._effective_source_settings(event.source_id)
                     ann_dict = event.annotations.get(ANNOTATION_NAMESPACE, {})
-                    should_enqueue = True
+                    should_enqueue = eff_auto
                     if ann_dict:
                         ann_status = ann_dict.get("status")
                         ann_media_rev = ann_dict.get("media_revision")
@@ -380,13 +451,14 @@ class VisionCoordinator:
                             ttl_seconds=res_ttl,
                         )
                         if ann_gen is not None:
+                            ev_digest, ev_payload = self._event_profile_for_source(event.source_id)
                             _, enqueued = await self.job_store.enqueue_job(
                                 event_id=event_id,
                                 media_revision=event.media_revision,
-                                profile_digest=self.profile_digest,
+                                profile_digest=ev_digest,
                                 is_manual=False,
                                 annotation_generation=ann_gen,
-                                profile_payload=self.profile_payload,
+                                profile_payload=ev_payload,
                             )
                             if enqueued:
                                 _LOGGER.debug(
@@ -504,14 +576,14 @@ class VisionCoordinator:
                 )
                 return False
 
-            digest = self.profile_digest
+            ev_digest, ev_payload = self._event_profile_for_source(event.source_id)
             _, enqueued = await self.job_store.enqueue_job(
                 event_id=event_id,
                 media_revision=event.media_revision,
-                profile_digest=digest,
+                profile_digest=ev_digest,
                 is_manual=True,
                 annotation_generation=ann_gen,
-                profile_payload=self.profile_payload,
+                profile_payload=ev_payload,
             )
             if enqueued:
                 self.worker.notify()

@@ -7,6 +7,6 @@
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/ivmreg/ha-event-vision/issues",
   "dependencies": ["event_recording"],
-  "requirements": ["Pillow==12.3.0"],
-  "version": "0.5.9"
+  "requirements": ["Pillow>=12.3.0"],
+  "version": "0.5.10"
 }

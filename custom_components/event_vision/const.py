@@ -151,6 +151,14 @@ MAX_FRAME_CACHE_TTL = 86400.0
 SERVICE_ANALYZE = "analyze"
 SERVICE_ANALYZE_INCIDENT = "analyze_incident"
 
+# Home Assistant bus events
+EVENT_VISION_ANALYSIS_COMPLETED = "event_vision_analysis_completed"
+EVENT_VISION_INCIDENT_ANALYZED = "event_vision_incident_analyzed"
+
+# Per-source overrides (keyed by source_id)
+CONF_SOURCE_OVERRIDES = "source_overrides"
+MAX_SOURCE_OVERRIDES = 64
+
 # Diagnostic Logging
 CONF_ENABLE_DEBUG_LOGGING = "enable_debug_logging"
 DEFAULT_ENABLE_DEBUG_LOGGING = False

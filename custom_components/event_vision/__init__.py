@@ -37,6 +37,7 @@ from .const import (
     CONF_PROMPT_INSTRUCTIONS,
     CONF_PROVIDER_TIMEOUT,
     CONF_SAMPLING_POLICY,
+    CONF_SOURCE_OVERRIDES,
     DEFAULT_AUTO_ANALYZE,
     DEFAULT_CONCURRENCY,
     DEFAULT_ENABLE_DEBUG_LOGGING,
@@ -55,6 +56,8 @@ from .const import (
     DEFAULT_PROVIDER_TIMEOUT,
     DEFAULT_SAMPLING_POLICY,
     DOMAIN,
+    EVENT_VISION_ANALYSIS_COMPLETED,
+    EVENT_VISION_INCIDENT_ANALYZED,
     MAX_FUSION_PROMPT_INSTRUCTIONS_LEN,
     MAX_PROMPT_INSTRUCTIONS_LEN,
     SERVICE_ANALYZE,
@@ -242,6 +245,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         fusion_prompt_instructions=fusion_instructions or None,
         fusion_job_deadline=fusion_job_deadline,
     )
+    raw_overrides = config_data.get(CONF_SOURCE_OVERRIDES)
+    source_overrides = (
+        {str(k).strip(): dict(v) for k, v in raw_overrides.items() if str(k).strip() and isinstance(v, dict)}
+        if isinstance(raw_overrides, dict)
+        else {}
+    )
+
+    def _fire_analysis_completed(payload: dict[str, Any]) -> None:
+        hass.bus.async_fire(EVENT_VISION_ANALYSIS_COMPLETED, payload)
+
+    def _fire_incident_analyzed(payload: dict[str, Any]) -> None:
+        hass.bus.async_fire(EVENT_VISION_INCIDENT_ANALYZED, payload)
+
     worker = AnalysisWorker(
         job_store=job_store,
         gemini_client=gemini_client,
@@ -250,6 +266,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         worker_id=f"worker-{entry.entry_id[:8]}",
         concurrency=concurrency,
         cache=frame_cache,
+        on_analysis_complete=_fire_analysis_completed,
+        on_fusion_complete=_fire_incident_analyzed,
         **analysis_options,
     )
     coordinator = VisionCoordinator(
@@ -257,6 +275,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         worker=worker,
         recording_api=rec_api,
         auto_analyze=auto_analyze,
+        source_overrides=source_overrides,
         **analysis_options,
     )
 

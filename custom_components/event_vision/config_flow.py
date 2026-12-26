@@ -32,6 +32,7 @@ from .const import (
     CONF_PROMPT_INSTRUCTIONS,
     CONF_PROVIDER_TIMEOUT,
     CONF_SAMPLING_POLICY,
+    CONF_SOURCE_OVERRIDES,
     DEFAULT_AUTO_ANALYZE,
     DEFAULT_CONCURRENCY,
     DEFAULT_ENABLE_DEBUG_LOGGING,
@@ -52,6 +53,7 @@ from .const import (
     DOMAIN,
     MAX_FUSION_PROMPT_INSTRUCTIONS_LEN,
     MAX_PROMPT_INSTRUCTIONS_LEN,
+    MAX_SOURCE_OVERRIDES,
     SAMPLING_POLICY_SPARSE_ANCHORS,
     SAMPLING_POLICY_TRIGGER_RELEVANT,
     VALID_SAMPLING_POLICIES,
@@ -76,9 +78,10 @@ from .validation import number_spec_selector
 # Native Home Assistant form section ids. Sections are presentation only; all
 # values are stored as flat option keys, never nested under these ids.
 SECTION_FUSION = "fusion"
+SECTION_SOURCES = "sources"
 SECTION_ADVANCED = "advanced"
 
-_VISION_SECTION_IDS = frozenset({SECTION_FUSION, SECTION_ADVANCED})
+_VISION_SECTION_IDS = frozenset({SECTION_FUSION, SECTION_SOURCES, SECTION_ADVANCED})
 
 # Map submitted fields to the section that renders them so a validation error
 # can re-open the section holding the invalid field.
@@ -87,6 +90,7 @@ _VISION_FIELD_SECTIONS = {
     CONF_FUSION_MAX_FRAMES: SECTION_FUSION,
     CONF_FUSION_PROMPT_INSTRUCTIONS: SECTION_FUSION,
     CONF_FUSION_JOB_DEADLINE: SECTION_FUSION,
+    CONF_SOURCE_OVERRIDES: SECTION_SOURCES,
     CONF_JOB_DEADLINE: SECTION_ADVANCED,
     CONF_PROVIDER_TIMEOUT: SECTION_ADVANCED,
     CONF_EXTRACTION_TIMEOUT: SECTION_ADVANCED,
@@ -95,6 +99,66 @@ _VISION_FIELD_SECTIONS = {
     CONF_FRAME_CACHE_TTL: SECTION_ADVANCED,
     CONF_ENABLE_DEBUG_LOGGING: SECTION_ADVANCED,
 }
+
+
+def _source_override_rows(stored: Any) -> list[dict[str, Any]]:
+    """Serialize stored source_overrides dict into ObjectSelector rows."""
+    if not isinstance(stored, Mapping):
+        return []
+    rows: list[dict[str, Any]] = []
+    for source_id, cfg in stored.items():
+        if not isinstance(source_id, str) or not source_id.strip() or not isinstance(cfg, Mapping):
+            continue
+        row: dict[str, Any] = {
+            "source_id": source_id.strip(),
+            "auto_analyze": bool(cfg.get("auto_analyze", True)),
+            "prompt_instructions": str(cfg.get("prompt_instructions") or ""),
+            "model": str(cfg.get("model") or ""),
+        }
+        if cfg.get("max_frames") is not None:
+            row["max_frames"] = cfg["max_frames"]
+        rows.append(row)
+    return rows
+
+
+def _parse_source_overrides(raw_rows: Any) -> tuple[dict[str, dict[str, Any]], str | None]:
+    """Validate and normalize submitted per-source override rows."""
+    if isinstance(raw_rows, Mapping):
+        rows_list: list[Any] = [raw_rows]
+    elif isinstance(raw_rows, list):
+        rows_list = raw_rows
+    else:
+        return {}, "invalid_source_overrides"
+
+    if len(rows_list) > MAX_SOURCE_OVERRIDES:
+        return {}, "invalid_source_overrides"
+
+    parsed: dict[str, dict[str, Any]] = {}
+    for row in rows_list:
+        if not isinstance(row, Mapping):
+            return {}, "invalid_source_overrides"
+        src = str(row.get("source_id") or "").strip()
+        if not src or len(src) > 128 or src in parsed:
+            return {}, "invalid_source_overrides"
+        entry_cfg: dict[str, Any] = {
+            "auto_analyze": bool(row.get("auto_analyze", True)),
+        }
+        raw_prompt = str(row.get("prompt_instructions") or "").strip()
+        if len(raw_prompt) > MAX_PROMPT_INSTRUCTIONS_LEN:
+            return {}, "instructions_too_long"
+        if raw_prompt:
+            entry_cfg["prompt_instructions"] = raw_prompt
+        raw_model = str(row.get("model") or "").strip()
+        if raw_model:
+            entry_cfg["model"] = raw_model
+        raw_mf = row.get("max_frames")
+        if raw_mf is not None and raw_mf != "":
+            try:
+                entry_cfg["max_frames"] = int(SPEC_MAX_FRAMES.validate(raw_mf))
+            except (ValidationError, ValueError, TypeError):
+                return {}, "invalid_max_frames"
+        parsed[src] = entry_cfg
+    return parsed, None
 
 
 def _flatten_sections(
@@ -422,13 +486,32 @@ class EventVisionOptionsFlow(config_entries.OptionsFlow):
                 )
             )
 
+            if CONF_SOURCE_OVERRIDES in submitted:
+                parsed_overrides, ov_err = _parse_source_overrides(
+                    submitted[CONF_SOURCE_OVERRIDES]
+                )
+                if ov_err:
+                    errors[CONF_SOURCE_OVERRIDES] = ov_err
+                else:
+                    values[CONF_SOURCE_OVERRIDES] = parsed_overrides
+            elif CONF_SOURCE_OVERRIDES in current_data:
+                values[CONF_SOURCE_OVERRIDES] = current_data[CONF_SOURCE_OVERRIDES]
+
             # Coupled budgets use the newly submitted values, not the stored ones.
             if not errors:
+                effective_max_frames = max(
+                    [max_frames]
+                    + [
+                        int(cfg["max_frames"])
+                        for cfg in (values.get(CONF_SOURCE_OVERRIDES) or {}).values()
+                        if isinstance(cfg, Mapping) and cfg.get("max_frames") is not None
+                    ]
+                )
                 valid_budget, _ = validate_budget_bounds(
                     job_deadline=values[CONF_JOB_DEADLINE],
                     provider_timeout=values[CONF_PROVIDER_TIMEOUT],
                     extraction_timeout=values[CONF_EXTRACTION_TIMEOUT],
-                    max_frames=max_frames,
+                    max_frames=effective_max_frames,
                     max_attempts=values[CONF_MAX_ATTEMPTS],
                 )
                 if not valid_budget:
@@ -559,6 +642,55 @@ class EventVisionOptionsFlow(config_entries.OptionsFlow):
                 ): selector.BooleanSelector(),
             }
         )
+        raw_sources = displayed.get(CONF_SOURCE_OVERRIDES)
+        suggested_sources = (
+            raw_sources
+            if isinstance(raw_sources, list)
+            else _source_override_rows(raw_sources)
+        )
+        sources = vol.Schema(
+            {
+                vol.Optional(
+                    CONF_SOURCE_OVERRIDES,
+                    description={"suggested_value": suggested_sources},
+                ): selector.ObjectSelector(
+                    selector.ObjectSelectorConfig(
+                        multiple=True,
+                        label_field="source_id",
+                        description_field="prompt_instructions",
+                        fields={
+                            "source_id": selector.ObjectSelectorField(
+                                selector=selector.TextSelector().serialize()["selector"],
+                                label="Source ID",
+                                required=True,
+                            ),
+                            "auto_analyze": selector.ObjectSelectorField(
+                                selector=selector.BooleanSelector().serialize()["selector"],
+                                label="Auto-analyze this source",
+                                required=False,
+                            ),
+                            "prompt_instructions": selector.ObjectSelectorField(
+                                selector=selector.TextSelector(
+                                    selector.TextSelectorConfig(multiline=True)
+                                ).serialize()["selector"],
+                                label="Custom prompt instructions (blank uses global)",
+                                required=False,
+                            ),
+                            "max_frames": selector.ObjectSelectorField(
+                                selector=number_spec_selector(SPEC_MAX_FRAMES).serialize()["selector"],
+                                label="Max frames override (optional)",
+                                required=False,
+                            ),
+                            "model": selector.ObjectSelectorField(
+                                selector=selector.TextSelector().serialize()["selector"],
+                                label="Model override (blank uses global)",
+                                required=False,
+                            ),
+                        },
+                    )
+                ),
+            }
+        )
 
         return vol.Schema(
             {
@@ -616,6 +748,9 @@ class EventVisionOptionsFlow(config_entries.OptionsFlow):
                 ): selector.TextSelector(selector.TextSelectorConfig(multiline=True)),
                 vol.Required(SECTION_FUSION): data_entry_flow.section(
                     fusion, {"collapsed": SECTION_FUSION not in expanded}
+                ),
+                vol.Optional(SECTION_SOURCES): data_entry_flow.section(
+                    sources, {"collapsed": SECTION_SOURCES not in expanded}
                 ),
                 vol.Required(SECTION_ADVANCED): data_entry_flow.section(
                     advanced, {"collapsed": SECTION_ADVANCED not in expanded}

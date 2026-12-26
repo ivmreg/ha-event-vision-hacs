@@ -57,6 +57,15 @@
               "fusion_job_deadline": "Must fit the fusion frame budget, provider timeout, and extraction timeout."
             }
           },
+          "sources": {
+            "name": "Per-Source Overrides (optional)",
+            "data": {
+              "source_overrides": "Source Overrides"
+            },
+            "data_description": {
+              "source_overrides": "Override auto-analysis, custom prompt instructions, frame budget, or model for specific source IDs."
+            }
+          },
           "advanced": {
             "name": "Timeouts, Attempts & Cache",
             "data": {
@@ -90,7 +99,8 @@
       "invalid_extraction_timeout": "Extraction timeout must be between 2 and 30 seconds.",
       "invalid_max_attempts": "Maximum attempts must be a whole number between 1 and 5.",
       "invalid_frame_cache_mb": "Frame cache budget must be an integer between 0 and 512 MB.",
-      "invalid_frame_cache_ttl": "Frame cache TTL must be between 10 and 86400 seconds."
+      "invalid_frame_cache_ttl": "Frame cache TTL must be between 10 and 86400 seconds.",
+      "invalid_source_overrides": "Each source override must specify a unique source ID and valid settings."
     }
   },
   "entity": {

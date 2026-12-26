@@ -20,7 +20,7 @@ import asyncio
 import logging
 import math
 import random
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any
@@ -220,10 +220,14 @@ class AnalysisWorker:
         fusion_prompt_instructions: str | None = None,
         fusion_job_deadline: float = DEFAULT_FUSION_JOB_DEADLINE,
         cache: FrameCache | None = None,
+        on_analysis_complete: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
+        on_fusion_complete: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
     ) -> None:
         self._job_store = job_store
         self._fusion_job_store = fusion_job_store
         self._cache = cache or getattr(frame_extractor, "cache", None)
+        self._on_analysis_complete = on_analysis_complete
+        self._on_fusion_complete = on_fusion_complete
         self._enable_fusion = bool(enable_fusion)
         self._fusion_max_frames = max(
             MIN_FUSION_MAX_FRAMES, min(int(fusion_max_frames), MAX_FUSION_MAX_FRAMES)
@@ -938,6 +942,23 @@ class AnalysisWorker:
                 await self._job_store.complete_job(
                     job.id, job.generation, claim_token=job.claim_token
                 )
+                details = complete_annotation.activity_details or {}
+                await self._invoke_callback(
+                    self._on_analysis_complete,
+                    {
+                        "event_id": job.event_id,
+                        "source_id": event.source_id,
+                        "kind": event.kind,
+                        "media_revision": job.media_revision,
+                        "activity": bool(result.activity),
+                        "activity_type": details.get("type", "unknown"),
+                        "title": details.get("title") or "",
+                        "summary": result.summary or "",
+                        "objects": list(result.objects or []),
+                        "has_media": bool(available_media),
+                        "start_at": format_iso(event.start_at),
+                    },
+                )
                 _LOGGER.info(
                     "Successfully analyzed and committed event %s (media_rev=%s, gen=%s)",
                     job.event_id,
@@ -970,6 +991,20 @@ class AnalysisWorker:
             await self._cleanup_media_pins([lease_pin] if lease_pin else [])
             if lease_pin:
                 _LOGGER.debug("Released media lease pin %s for event %s", lease_pin, job.event_id)
+
+    async def _invoke_callback(
+        self,
+        callback: Callable[[dict[str, Any]], Awaitable[None] | None] | None,
+        payload: dict[str, Any],
+    ) -> None:
+        if callback is None:
+            return
+        try:
+            res = callback(payload)
+            if asyncio.iscoroutine(res) or isinstance(res, Awaitable):
+                await res
+        except Exception as err:
+            _LOGGER.warning("Event Vision completion callback failed: %s", err)
 
     async def _cleanup_media_pins(self, pins: list[Any]) -> None:
         """Release acquired media pins under an owned task, awaiting settlement on cancel."""
@@ -1649,6 +1684,16 @@ class AnalysisWorker:
                 if cas_ok:
                     await self._fusion_job_store.complete_fusion_job(
                         job.id, job.generation, claim_token=job.claim_token
+                    )
+                    await self._invoke_callback(
+                        self._on_fusion_complete,
+                        {
+                            "incident_id": job.incident_id,
+                            "activity": bool(fusion_result.activity),
+                            "narrative": fusion_result.narrative or "",
+                            "member_event_ids": [ev.event_id for ev in available_events],
+                            "match_count": len(fusion_result.possible_cross_view_matches or []),
+                        },
                     )
                 else:
                     _LOGGER.warning(
