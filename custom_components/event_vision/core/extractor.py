@@ -17,7 +17,10 @@ import logging
 import math
 import re
 import shutil
+import time
+from collections import OrderedDict
 from pathlib import Path
+from typing import Any
 from weakref import WeakValueDictionary
 
 from ..const import (
@@ -78,6 +81,9 @@ def validate_image_bytes(data: bytes) -> str:
 class FrameExtractor:
     """Extracts anchored frames from verified media paths."""
 
+    _DURATION_CACHE_TTL_SECONDS = 300.0
+    _DURATION_CACHE_MAX_ENTRIES = 256
+
     def __init__(
         self,
         ffmpeg_bin: str | None = None,
@@ -89,6 +95,9 @@ class FrameExtractor:
         self._cache = cache
         self._batch_video = batch_video
         self._clip_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self._duration_cache: OrderedDict[tuple[str, int, int], tuple[float, float]] = (
+            OrderedDict()
+        )
 
     @property
     def cache(self) -> FrameCache | None:
@@ -101,17 +110,45 @@ class FrameExtractor:
             return shutil.which(self._ffmpeg_bin)
         return shutil.which("ffmpeg")
 
+    @staticmethod
+    def _duration_cache_key(media_path: Path, stat_res: Any) -> tuple[str, int, int]:
+        """Build a delimiter-free cache key from path and file identity."""
+        return (
+            str(media_path),
+            int(getattr(stat_res, "st_mtime_ns", 0)),
+            int(getattr(stat_res, "st_size", 0)),
+        )
+
     async def video_duration(self, media_path: Path, timeout_seconds: float) -> float | None:
         """Read the video track duration, including for older journal entries.
+
+        Results are cached by file path, mtime_ns, and size with a TTL and LRU
+        eviction to avoid repeated ffprobe subprocess calls for the same file.
+        Transient probe failures are not cached and never overwrite a valid entry.
 
         A container can outlast its video track, for example when audio has a
         later timestamp. Only use a track duration when its timeline starts at
         the container origin; otherwise the planner cannot safely represent it.
         """
+        try:
+            stat_res = await asyncio.to_thread(media_path.stat)
+        except OSError:
+            return None
+
+        cache_key = self._duration_cache_key(media_path, stat_res)
+        cached = self._duration_cache.get(cache_key)
+        if cached is not None:
+            cached_at, cached_duration = cached
+            if time.monotonic() - cached_at < self._DURATION_CACHE_TTL_SECONDS:
+                self._duration_cache.move_to_end(cache_key)
+                return cached_duration
+            self._duration_cache.pop(cache_key, None)
+
         binary = await asyncio.to_thread(shutil.which, "ffprobe")
         if not binary:
             return None
         proc = None
+        result: float | None = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 binary, "-v", "error", "-select_streams", "v:0", "-show_entries",
@@ -130,7 +167,8 @@ class FrameExtractor:
                 return None
             if duration <= 0 or abs(start - origin) > 0.1:
                 return None
-            return duration
+            result = duration
+            return result
         except (OSError, ValueError, TypeError, KeyError, IndexError, TimeoutError):
             return None
         finally:
@@ -140,6 +178,12 @@ class FrameExtractor:
                 except ProcessLookupError:
                     pass
                 await proc.wait()
+            if result is not None:
+                if cache_key in self._duration_cache:
+                    self._duration_cache.move_to_end(cache_key)
+                elif len(self._duration_cache) >= self._DURATION_CACHE_MAX_ENTRIES:
+                    self._duration_cache.popitem(last=False)
+                self._duration_cache[cache_key] = (time.monotonic(), result)
 
     async def extract_from_path(
         self,

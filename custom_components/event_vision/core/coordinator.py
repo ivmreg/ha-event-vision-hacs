@@ -239,22 +239,22 @@ class VisionCoordinator:
         if self._unsub_recording:
             try:
                 self._unsub_recording()
-            except Exception:
-                pass
+            except Exception as err:
+                _LOGGER.warning("Error unsubscribing recording listener: %s", err)
             self._unsub_recording = None
 
         if self._unsub_incidents:
             try:
                 self._unsub_incidents()
-            except Exception:
-                pass
+            except Exception as err:
+                _LOGGER.warning("Error unsubscribing incident listener: %s", err)
             self._unsub_incidents = None
 
         if self._unsub_consumer:
             try:
                 self._unsub_consumer()
-            except Exception:
-                pass
+            except Exception as err:
+                _LOGGER.warning("Error unregistering consumer: %s", err)
             self._unsub_consumer = None
 
     def check_and_rebind_recording_api(self, current_api: Any, available: bool = True) -> bool:

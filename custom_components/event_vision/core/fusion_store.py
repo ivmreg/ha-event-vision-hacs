@@ -7,6 +7,7 @@ Backed by common DurableQueueEngine core.
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -116,6 +117,10 @@ class FusionJobStore:
 
     async def compact(self) -> int:
         return await self._engine.compact_terminal()
+
+    async def get_earliest_next_attempt_at(self) -> datetime | None:
+        """Return the earliest next_attempt_at among pending fusion jobs, or None."""
+        return await self._engine.get_earliest_next_attempt_at()
 
     async def lease_fusion_job(
         self, worker_id: str, lease_seconds: float = 300.0

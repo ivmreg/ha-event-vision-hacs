@@ -19,7 +19,7 @@ import secrets
 import sqlite3
 import threading
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -673,6 +673,42 @@ class DurableQueueEngine:
                 except Exception:
                     pass
                 raise err
+
+    async def get_earliest_next_attempt_at(self) -> datetime | None:
+        """Return the earliest eligible timestamp among pending jobs, or None.
+
+        Pending jobs with NULL next_attempt_at are immediately eligible and
+        return the UTC epoch (1970-01-01T00:00:00Z). Used by the worker to
+        schedule event-driven wakes instead of fixed polling.
+        """
+        return await asyncio.to_thread(self._sync_get_earliest_next_attempt_at)
+
+    def _sync_get_earliest_next_attempt_at(self) -> datetime | None:
+        with self._lock:
+            assert self._conn is not None
+            cur = self._conn.cursor()
+            cur.execute(
+                f"""
+                SELECT MIN(CASE WHEN next_attempt_at IS NULL THEN '' ELSE next_attempt_at END) AS earliest
+                FROM {self._spec.table_name}
+                WHERE status = 'pending';
+                """
+            )
+            row = cur.fetchone()
+            if not row or row.get("earliest") is None:
+                return None
+            if row["earliest"] == "":
+                return datetime(1970, 1, 1, tzinfo=UTC)
+            try:
+                return ensure_utc(row["earliest"])
+            except Exception as err:
+                _LOGGER.debug(
+                    "Failed to parse earliest next_attempt_at %r in %s: %s",
+                    row["earliest"],
+                    self._spec.table_name,
+                    err,
+                )
+                return None
 
     async def complete(
         self,

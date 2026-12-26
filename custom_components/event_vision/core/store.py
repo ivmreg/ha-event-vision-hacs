@@ -91,6 +91,10 @@ class AnalysisJobStore:
         """Clear provider cooldown for testing or administrative resets."""
         await self._engine.clear_cooldown(key=provider)
 
+    async def get_earliest_next_attempt_at(self) -> datetime | None:
+        """Return the earliest next_attempt_at among pending jobs, or None."""
+        return await self._engine.get_earliest_next_attempt_at()
+
     # Public aliases for convenient caller access
     get_cooldown = get_provider_cooldown
     extend_cooldown = extend_provider_cooldown

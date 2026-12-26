@@ -88,6 +88,7 @@ class FrameCache:
         self._max_bytes = max(0, int(max_bytes))
         self._ttl_seconds = max(0.0, float(ttl_seconds))
         self._entries: OrderedDict[str, CachedFrame] = OrderedDict()
+        self._fingerprint_index: dict[str, set[str]] = {}
         self._current_bytes: int = 0
         self._hits: int = 0
         self._misses: int = 0
@@ -128,6 +129,16 @@ class FrameCache:
         seek_str = format_canonical_seek(canonical_seek)
         return f"{source_fingerprint}:{media_revision}:{seek_str}:{extraction_settings}"
 
+    def _unindex_key(self, key: str, fingerprint: str | None) -> None:
+        if not fingerprint:
+            return
+        idx_set = self._fingerprint_index.get(fingerprint)
+        if idx_set is None:
+            return
+        idx_set.discard(key)
+        if not idx_set:
+            del self._fingerprint_index[fingerprint]
+
     async def get(self, key: str) -> CachedFrame | None:
         """Retrieve cached frame if present and not expired."""
         if not self.enabled:
@@ -148,6 +159,7 @@ class FrameCache:
                 self._current_bytes -= frame.size_bytes
                 self._evictions += 1
                 self._misses += 1
+                self._unindex_key(key, frame.source_fingerprint)
                 _LOGGER.debug(
                     "FrameCache TTL expired for key: %s (age=%.1fs, size=%d bytes)",
                     key,
@@ -176,16 +188,18 @@ class FrameCache:
         if size > self._max_bytes or self._closed:
             return False
 
-        # If entry already exists, subtract its size
+        # If entry already exists, subtract its size and remove from index
         existing = self._entries.pop(key, None)
         if existing:
             self._current_bytes -= existing.size_bytes
+            self._unindex_key(key, existing.source_fingerprint)
 
         # Evict oldest entries until within budget
         while (self._current_bytes + size) > self._max_bytes and self._entries:
-            _, oldest = self._entries.popitem(last=False)
+            old_key, oldest = self._entries.popitem(last=False)
             self._current_bytes -= oldest.size_bytes
             self._evictions += 1
+            self._unindex_key(old_key, oldest.source_fingerprint)
             _LOGGER.debug(
                 "FrameCache LRU eviction (freed=%d bytes, remaining=%d/%d bytes)",
                 oldest.size_bytes,
@@ -205,6 +219,8 @@ class FrameCache:
             extraction_settings=extraction_settings,
         )
         self._entries[key] = entry
+        if source_fingerprint:
+            self._fingerprint_index.setdefault(source_fingerprint, set()).add(key)
         self._current_bytes += size
         _LOGGER.debug(
             "FrameCache stored entry for key: %s (size=%d bytes, cache_total=%d/%d bytes)",
@@ -352,7 +368,11 @@ class FrameCache:
         media_revision: int,
         extraction_settings: str = DEFAULT_EXTRACTION_SETTINGS,
     ) -> list[tuple[float, bytes, str]]:
-        """Return non-expired cached (canonical_seek, data, mime_type) tuples matching extraction settings."""
+        """Return non-expired cached (canonical_seek, data, mime_type) tuples matching extraction settings.
+
+        Uses a secondary fingerprint index for O(1) lookup instead of scanning
+        all cache entries.
+        """
         if not self.enabled or self._closed:
             return []
 
@@ -360,15 +380,29 @@ class FrameCache:
         results: list[tuple[float, bytes, str]] = []
 
         async with self._lock:
-            for entry in self._entries.values():
-                if (
-                    entry.source_fingerprint == source_fingerprint
-                    and entry.media_revision == media_revision
-                    and entry.extraction_settings == extraction_settings
-                ):
+            candidate_keys = self._fingerprint_index.get(source_fingerprint)
+            if candidate_keys:
+                expired_keys: list[str] = []
+                for key in candidate_keys:
+                    entry = self._entries.get(key)
+                    if entry is None:
+                        expired_keys.append(key)
+                        continue
+                    if entry.media_revision != media_revision:
+                        continue
+                    if entry.extraction_settings != extraction_settings:
+                        continue
                     if self._ttl_seconds > 0 and (now - entry.created_at) > self._ttl_seconds:
+                        expired_keys.append(key)
                         continue
                     results.append((entry.canonical_seek, entry.data, entry.mime_type))
+
+                for key in expired_keys:
+                    entry = self._entries.pop(key, None)
+                    if entry is not None:
+                        self._current_bytes -= entry.size_bytes
+                        self._evictions += 1
+                    self._unindex_key(key, source_fingerprint)
 
             if results:
                 self._hits += len(results)
@@ -418,6 +452,7 @@ class FrameCache:
             count = len(self._entries)
             self._epoch += 1
             self._entries.clear()
+            self._fingerprint_index.clear()
             self._current_bytes = 0
             for fut in list(self._in_flight.values()):
                 if not fut.done():

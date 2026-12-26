@@ -5,10 +5,6 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-try:
-    import probatio as vol
-except ImportError:
-    import voluptuous as vol
 from homeassistant.core import (
     HomeAssistant,
     ServiceCall,
@@ -17,6 +13,8 @@ from homeassistant.core import (
 )
 from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from homeassistant.helpers import config_validation as cv
+
+from custom_components.event_recording.vol_compat import vol
 
 from .const import DOMAIN, SERVICE_ANALYZE, SERVICE_ANALYZE_INCIDENT
 from .core.models import is_user_authorized_for_event

@@ -22,7 +22,7 @@ import math
 import random
 from collections.abc import Awaitable
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 from weakref import WeakValueDictionary
 
@@ -373,8 +373,9 @@ class AnalysisWorker:
             try:
                 processed = await self.process_next_job()
                 if not processed:
+                    wait_timeout = await self._compute_idle_timeout()
                     try:
-                        await asyncio.wait_for(self._wake_event.wait(), timeout=self._poll_interval)
+                        await asyncio.wait_for(self._wake_event.wait(), timeout=wait_timeout)
                     except TimeoutError:
                         pass
                     self._wake_event.clear()
@@ -385,6 +386,51 @@ class AnalysisWorker:
                     "Unexpected error in analysis worker loop: %s", sanitize_error_code(err)
                 )
                 await asyncio.sleep(self._poll_interval)
+
+    async def _compute_idle_timeout(self) -> float:
+        """Compute dynamic idle timeout based on earliest pending job wake time.
+
+        Wakes when the earliest deferred pending job becomes eligible or, when
+        pending work exists during a provider cooldown, when the cooldown expires.
+        Falls back to poll_interval when blocked, idle, or when a due job was not
+        claimable (preventing busy-loops).
+        """
+        if not self._rec_api.is_open or self._semaphore.locked():
+            return self._poll_interval
+
+        now = utc_now()
+        earliest: datetime | None = None
+
+        try:
+            job_wake = await self._job_store.get_earliest_next_attempt_at()
+            if job_wake is not None:
+                earliest = job_wake
+        except Exception as err:
+            _LOGGER.debug("Failed to query earliest analysis job wake time: %s", err)
+
+        if self._enable_fusion and self._fusion_job_store is not None:
+            try:
+                fusion_wake = await self._fusion_job_store.get_earliest_next_attempt_at()
+                if fusion_wake is not None and (earliest is None or fusion_wake < earliest):
+                    earliest = fusion_wake
+            except Exception as err:
+                _LOGGER.debug("Failed to query earliest fusion job wake time: %s", err)
+
+        if earliest is None:
+            return self._poll_interval
+
+        try:
+            cooldown_until = await self._job_store.get_provider_cooldown()
+            if cooldown_until is not None and cooldown_until > now:
+                if cooldown_until > earliest:
+                    earliest = cooldown_until
+        except Exception as err:
+            _LOGGER.debug("Failed to query provider cooldown for idle wake: %s", err)
+
+        seconds_until = (earliest - now).total_seconds()
+        if seconds_until <= 0:
+            return self._poll_interval
+        return min(max(0.1, seconds_until), self._poll_interval)
 
     async def process_next_job(self) -> bool:
         """Attempt to lease and execute one eligible job with bounded concurrency."""
@@ -516,6 +562,7 @@ class AnalysisWorker:
                     await _settled_operation(self._settle_unfinished_claim(job, cancelled))
             finally:
                 self._semaphore.release()
+                self._wake_event.set()
 
     async def _execute_job(self, job: AnalysisJob) -> None:
         """Execute single analysis job with derived media lease pin and CAS protection."""

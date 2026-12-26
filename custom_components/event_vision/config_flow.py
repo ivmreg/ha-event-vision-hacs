@@ -6,13 +6,11 @@ import math
 from collections.abc import Mapping
 from typing import Any
 
-try:
-    import probatio as vol
-except ImportError:
-    import voluptuous as vol
 from homeassistant import config_entries, data_entry_flow
 from homeassistant.core import callback
 from homeassistant.helpers import selector
+
+from custom_components.event_recording.vol_compat import vol
 
 from .const import (
     CAS_CLEANUP_MARGIN_SECONDS,

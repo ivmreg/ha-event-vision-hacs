@@ -32,7 +32,7 @@ from ..const import (
 #: recorder's producer-specific sources are host/provider observations, while
 #: camera PTS and unknown origins stay untrusted.
 _TRUSTED_CLOCK_SOURCES = frozenset(
-    {"ntp", "ptp", "wall_clock", "ha_stream", "go2rtc", "frigate_nvr"}
+    {"ntp", "ptp", "wall_clock", "ha_stream", "go2rtc"}
 )
 
 
