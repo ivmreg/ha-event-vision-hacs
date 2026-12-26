@@ -25,7 +25,11 @@ from weakref import WeakValueDictionary
 
 from ..const import (
     DEFAULT_EXTRACTION_TIMEOUT,
+    DEFAULT_FRAME_DEDUP_MAE_THRESHOLD,
+    DEFAULT_JPEG_QSCALE,
+    DEFAULT_MAX_FRAME_DIMENSION,
     DEFAULT_MAX_FRAMES,
+    DEFAULT_STILL_JPEG_QUALITY,
     MAX_FRAMES_BUDGET,
     MAX_IMAGE_DIMENSION,
     MAX_IMAGE_SOURCE_BYTES,
@@ -78,6 +82,94 @@ def validate_image_bytes(data: bytes) -> str:
         raise FrameExtractionError("INVALID_IMAGE", "Image decoding failed") from err
 
 
+def downscale_image_bytes(
+    data: bytes,
+    max_dimension: int = DEFAULT_MAX_FRAME_DIMENSION,
+    jpeg_quality: int = DEFAULT_STILL_JPEG_QUALITY,
+) -> tuple[bytes, str]:
+    """Downscale oversized still images to fit within max_dimension (single Gemini tile).
+
+    Images already within max_dimension are returned byte-for-byte unchanged so
+    small fixtures and low-res streams avoid lossy re-encoding.
+    """
+    import io
+
+    from PIL import Image
+
+    with Image.open(io.BytesIO(data)) as image:
+        width, height = image.size
+        fmt = image.format
+        mime = "image/jpeg" if fmt == "JPEG" else "image/png"
+        if max(width, height) <= max_dimension:
+            return data, mime
+        rgb = image.convert("RGB") if image.mode != "RGB" else image.copy()
+
+    rgb.thumbnail((max_dimension, max_dimension), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    rgb.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
+    return buf.getvalue(), "image/jpeg"
+
+
+def _frame_luma_signature(data: bytes) -> bytes | None:
+    """Compute a 16x16 grayscale thumbnail signature for fast near-duplicate detection."""
+    try:
+        import io
+
+        from PIL import Image
+
+        with Image.open(io.BytesIO(data)) as img:
+            thumb = img.convert("L").resize((16, 16), Image.Resampling.BILINEAR)
+            return thumb.tobytes()
+    except Exception:
+        return None
+
+
+def deduplicate_similar_frames(
+    frames: list[ExtractedFrame],
+    mae_threshold: float = DEFAULT_FRAME_DEDUP_MAE_THRESHOLD,
+) -> list[ExtractedFrame]:
+    """Drop near-identical consecutive middle frames from the same clip before calling AI.
+
+    Safety invariants:
+    - Never drops frames when len(frames) <= 2.
+    - Always keeps the first and last frame in the sequence.
+    - Always keeps at least one frame for every distinct media_id (preserves multi-clip
+      coverage and negative-visibility provenance).
+    - Fails open (keeps frame) if an image cannot be decoded by Pillow.
+    """
+    if len(frames) <= 2 or mae_threshold <= 0.0:
+        return list(frames)
+
+    kept: list[ExtractedFrame] = []
+    seen_media_ids: set[str | None] = set()
+    last_kept_media_id: str | None = None
+    last_kept_sig: bytes | None = None
+    last_idx = len(frames) - 1
+
+    for idx, frame in enumerate(frames):
+        sig = _frame_luma_signature(frame.data)
+        must_keep = (
+            idx == 0
+            or idx == last_idx
+            or frame.media_id not in seen_media_ids
+            or sig is None
+            or last_kept_sig is None
+            or frame.media_id != last_kept_media_id
+        )
+        if not must_keep:
+            assert sig is not None and last_kept_sig is not None
+            mae = sum(abs(a - b) for a, b in zip(sig, last_kept_sig, strict=True)) / (256 * 255)
+            if mae < mae_threshold:
+                continue
+
+        kept.append(frame)
+        seen_media_ids.add(frame.media_id)
+        last_kept_media_id = frame.media_id
+        last_kept_sig = sig
+
+    return kept
+
+
 class FrameExtractor:
     """Extracts anchored frames from verified media paths."""
 
@@ -90,10 +182,14 @@ class FrameExtractor:
         cache: FrameCache | None = None,
         *,
         batch_video: bool = True,
+        max_frame_dimension: int = DEFAULT_MAX_FRAME_DIMENSION,
+        jpeg_qscale: int = DEFAULT_JPEG_QSCALE,
     ) -> None:
         self._ffmpeg_bin = ffmpeg_bin
         self._cache = cache
         self._batch_video = batch_video
+        self._max_frame_dimension = max(128, min(int(max_frame_dimension), MAX_IMAGE_DIMENSION))
+        self._jpeg_qscale = max(2, min(int(jpeg_qscale), 31))
         self._clip_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._duration_cache: OrderedDict[tuple[str, int, int], tuple[float, float]] = (
             OrderedDict()
@@ -326,13 +422,16 @@ class FrameExtractor:
                 "MEDIA_UNAVAILABLE", f"Cannot read media file: {err}"
             ) from err
 
-        detected_mime = await asyncio.to_thread(validate_image_bytes, raw_bytes)
+        await asyncio.to_thread(validate_image_bytes, raw_bytes)
+        scaled_bytes, final_mime = await asyncio.to_thread(
+            downscale_image_bytes, raw_bytes, self._max_frame_dimension
+        )
 
         if self._cache and cache_key:
             await self._cache.put(
                 key=cache_key,
-                frame_data=raw_bytes,
-                mime_type=detected_mime,
+                frame_data=scaled_bytes,
+                mime_type=final_mime,
                 canonical_seek=0.0,
                 source_fingerprint=source_fingerprint,
                 media_revision=media_revision,
@@ -340,8 +439,8 @@ class FrameExtractor:
 
         return [
             ExtractedFrame(
-                data=raw_bytes,
-                mime_type=detected_mime,
+                data=scaled_bytes,
+                mime_type=final_mime,
                 media_id=media_id,
                 offset_seconds=0.0,
                 timestamp_quality=timestamp_quality,
@@ -522,7 +621,7 @@ class FrameExtractor:
             "-an",
             "-sn",
             "-vf",
-            f"select='{select}',showinfo,scale=1280:1280:force_original_aspect_ratio=decrease",
+            f"select='{select}',showinfo,scale={self._max_frame_dimension}:{self._max_frame_dimension}:force_original_aspect_ratio=decrease",
             "-frames:v",
             str(len(timestamps)),
             "-fps_mode",
@@ -530,7 +629,7 @@ class FrameExtractor:
             "-threads",
             "1",
             "-q:v",
-            "3",
+            str(self._jpeg_qscale),
             "-f",
             "image2pipe",
             "pipe:1",
@@ -599,13 +698,13 @@ class FrameExtractor:
             "-i",
             str(media_path),
             "-vf",
-            "scale=1280:1280:force_original_aspect_ratio=decrease",
+            f"scale={self._max_frame_dimension}:{self._max_frame_dimension}:force_original_aspect_ratio=decrease",
             "-frames:v",
             "1",
             "-f",
             "image2",
             "-q:v",
-            "3",
+            str(self._jpeg_qscale),
             "pipe:1",
         ]
         proc = None

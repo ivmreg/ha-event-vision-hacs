@@ -54,7 +54,7 @@ from ..const import (
 )
 from .activity_details import build_activity_details
 from .cache import FrameCache
-from .extractor import FrameExtractor
+from .extractor import FrameExtractor, deduplicate_similar_frames
 from .fusion_store import FusionJobStore
 from .gemini import GeminiClient
 from .models import (
@@ -266,6 +266,40 @@ class AnalysisWorker:
         self._prefer_fusion = False
         self.event_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self.incident_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self._frames_extracted_total = 0
+        self._frames_sent_total = 0
+        self._frames_deduplicated_total = 0
+        self._activity_true_total = 0
+        self._activity_false_total = 0
+
+    def get_efficiency_stats(self) -> dict[str, Any]:
+        """Return privacy-safe AI efficiency metrics (tokens, latency, dedup, activity ratio)."""
+        provider_stats = (
+            self._gemini.get_usage_stats()
+            if self._gemini and hasattr(self._gemini, "get_usage_stats")
+            else {}
+        )
+        total_classified = self._activity_true_total + self._activity_false_total
+        activity_true_rate = (
+            round((self._activity_true_total / total_classified) * 100.0, 1)
+            if total_classified
+            else 0.0
+        )
+        dedup_rate = (
+            round((self._frames_deduplicated_total / self._frames_extracted_total) * 100.0, 1)
+            if self._frames_extracted_total
+            else 0.0
+        )
+        return {
+            **provider_stats,
+            "frames_extracted_total": self._frames_extracted_total,
+            "frames_sent_total": self._frames_sent_total,
+            "frames_deduplicated_total": self._frames_deduplicated_total,
+            "frame_dedup_rate_pct": dedup_rate,
+            "activity_true_total": self._activity_true_total,
+            "activity_false_total": self._activity_false_total,
+            "activity_true_rate_pct": activity_true_rate,
+        }
 
     def event_lock(self, event_id: str) -> asyncio.Lock:
         """Serialize short queue/reservation transitions with manual retries."""
@@ -873,12 +907,26 @@ class AnalysisWorker:
                 obs_state,
             )
 
-            # 6. Call direct Gemini REST generateContent
+            # 6. Deduplicate near-identical static middle frames and call Gemini REST
+            sent_frames = await asyncio.to_thread(deduplicate_similar_frames, accumulated_frames)
+            dedup_dropped = len(accumulated_frames) - len(sent_frames)
+            self._frames_extracted_total += len(accumulated_frames)
+            self._frames_sent_total += len(sent_frames)
+            self._frames_deduplicated_total += dedup_dropped
+            if dedup_dropped > 0:
+                _LOGGER.debug(
+                    "Deduplicated %d static frames for event %s (%d -> %d sent)",
+                    dedup_dropped,
+                    job.event_id,
+                    len(accumulated_frames),
+                    len(sent_frames),
+                )
+
             details_options = (
                 {"activity_details_version": job_details_version} if job_details_version else {}
             )
             result = await self._gemini.generate_analysis(
-                frames=accumulated_frames,
+                frames=sent_frames,
                 prompt_instructions=job_instructions,
                 timeout_seconds=job_provider_timeout,
                 model=job_model,
@@ -901,7 +949,7 @@ class AnalysisWorker:
                     "offset": round(f.offset_seconds, 3),
                     "timestamp_quality": f.timestamp_quality,
                 }
-                for f in accumulated_frames
+                for f in sent_frames
             ]
 
             complete_annotation = AnalysisAnnotation(
@@ -919,7 +967,7 @@ class AnalysisWorker:
                 activity_details=(
                     build_activity_details(
                         getattr(result, "activity_details", None),
-                        accumulated_frames,
+                        sent_frames,
                         available_media,
                         version=job_details_version,
                     )
@@ -939,6 +987,10 @@ class AnalysisWorker:
             )
 
             if committed:
+                if result.activity:
+                    self._activity_true_total += 1
+                else:
+                    self._activity_false_total += 1
                 await self._job_store.complete_job(
                     job.id, job.generation, claim_token=job.claim_token
                 )

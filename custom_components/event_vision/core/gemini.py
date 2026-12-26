@@ -26,8 +26,11 @@ from typing import Any
 import aiohttp
 
 from ..const import (
+    DEFAULT_FUSION_MAX_OUTPUT_TOKENS,
     DEFAULT_FUSION_PROMPT,
+    DEFAULT_MAX_OUTPUT_TOKENS,
     DEFAULT_MODEL,
+    DEFAULT_TEMPERATURE,
     GENERIC_MEDIA_PROMPT,
     MAX_FUSION_PROMPT_INSTRUCTIONS_LEN,
     MAX_OBJECT_LEN,
@@ -116,6 +119,91 @@ def parse_retry_after(
 
 GEMINI_HOST = "generativelanguage.googleapis.com"
 
+
+def _supports_thinking_budget_zero(model_name: str) -> bool:
+    """Return True for Gemini models known to accept thinkingConfig.thinkingBudget=0.
+
+    Explicitly avoids older 2.0/1.5 generations that reject thinkingConfig with 400.
+    """
+    m = (model_name or "").strip().lower()
+    if m.startswith("models/"):
+        m = m[len("models/") :]
+    return m.startswith("gemini-2.5-flash") or m in (
+        "gemini-flash-lite-latest",
+        "gemini-flash-latest",
+    )
+
+
+class GeminiUsageStats:
+    """Cumulative session telemetry for Gemini API calls (privacy-safe aggregates only)."""
+
+    def __init__(self) -> None:
+        self.calls_total = 0
+        self.calls_succeeded = 0
+        self.calls_failed = 0
+        self.calls_retried_without_thinking = 0
+        self.prompt_tokens = 0
+        self.candidates_tokens = 0
+        self.thoughts_tokens = 0
+        self.cached_tokens = 0
+        self.total_tokens = 0
+        self.total_latency_seconds = 0.0
+        self.bytes_uploaded = 0
+
+    def record_success(
+        self,
+        *,
+        latency_seconds: float,
+        bytes_uploaded: int,
+        usage: dict[str, Any] | None,
+    ) -> None:
+        self.calls_total += 1
+        self.calls_succeeded += 1
+        self.total_latency_seconds += max(0.0, float(latency_seconds))
+        self.bytes_uploaded += max(0, int(bytes_uploaded))
+        if isinstance(usage, dict):
+            self.prompt_tokens += int(usage.get("promptTokenCount") or 0)
+            self.candidates_tokens += int(usage.get("candidatesTokenCount") or 0)
+            self.thoughts_tokens += int(usage.get("thoughtsTokenCount") or 0)
+            self.cached_tokens += int(usage.get("cachedContentTokenCount") or 0)
+            self.total_tokens += int(usage.get("totalTokenCount") or 0)
+
+    def record_failure(self, *, latency_seconds: float, bytes_uploaded: int) -> None:
+        self.calls_total += 1
+        self.calls_failed += 1
+        self.total_latency_seconds += max(0.0, float(latency_seconds))
+        self.bytes_uploaded += max(0, int(bytes_uploaded))
+
+    def snapshot(self) -> dict[str, Any]:
+        avg_latency = (
+            round(self.total_latency_seconds / self.calls_total, 2) if self.calls_total else 0.0
+        )
+        avg_prompt = (
+            round(self.prompt_tokens / self.calls_succeeded, 1) if self.calls_succeeded else 0.0
+        )
+        avg_total = (
+            round(self.total_tokens / self.calls_succeeded, 1) if self.calls_succeeded else 0.0
+        )
+        avg_upload_kb = (
+            round((self.bytes_uploaded / self.calls_total) / 1024.0, 1) if self.calls_total else 0.0
+        )
+        return {
+            "calls_total": self.calls_total,
+            "calls_succeeded": self.calls_succeeded,
+            "calls_failed": self.calls_failed,
+            "calls_retried_without_thinking": self.calls_retried_without_thinking,
+            "prompt_tokens": self.prompt_tokens,
+            "candidates_tokens": self.candidates_tokens,
+            "thoughts_tokens": self.thoughts_tokens,
+            "cached_tokens": self.cached_tokens,
+            "total_tokens": self.total_tokens,
+            "avg_prompt_tokens": avg_prompt,
+            "avg_total_tokens": avg_total,
+            "avg_latency_seconds": avg_latency,
+            "bytes_uploaded": self.bytes_uploaded,
+            "avg_upload_kb": avg_upload_kb,
+        }
+
 # Regex patterns to detect disallowed private data in provider requests
 _PRIVATE_URL_PATTERN = re.compile(r"https?://|ftp://", re.IGNORECASE)
 _PRIVATE_PATH_PATTERN = re.compile(
@@ -155,6 +243,8 @@ class GeminiClient:
         api_key: str,
         model: str = DEFAULT_MODEL,
         session: aiohttp.ClientSession | None = None,
+        *,
+        disable_thinking: bool = True,
     ) -> None:
         if not api_key or not api_key.strip():
             raise GeminiKeyError("INVALID_KEY", "Gemini API key is required and cannot be empty.")
@@ -162,6 +252,13 @@ class GeminiClient:
         self._model = model.strip() or DEFAULT_MODEL
         self._session = session
         self._own_session = session is None
+        self._disable_thinking = bool(disable_thinking)
+        self._no_thinking_config_models: set[str] = set()
+        self._usage_stats = GeminiUsageStats()
+
+    def get_usage_stats(self) -> dict[str, Any]:
+        """Return aggregated token, latency, and upload telemetry for this client."""
+        return self._usage_stats.snapshot()
 
     @property
     def api_key(self) -> str:
@@ -225,7 +322,7 @@ class GeminiClient:
         for index, frame in enumerate(frames):
             if enriched:
                 group = media_groups.setdefault(frame.media_id, len(media_groups) + 1)
-                parts.append({"text": f"Frame F{index + 1}, media group G{group}."})
+                parts.append({"text": f"F{index + 1} (G{group})"})
             b64_data = base64.b64encode(frame.data).decode("ascii")
             parts.append(
                 {
@@ -236,23 +333,34 @@ class GeminiClient:
                 }
             )
 
+        target_model = model.strip() if model and model.strip() else self._model
+        gen_config: dict[str, Any] = {
+            "temperature": DEFAULT_TEMPERATURE,
+            "maxOutputTokens": DEFAULT_MAX_OUTPUT_TOKENS,
+            "response_mime_type": "application/json",
+            "response_schema": {
+                "type": "OBJECT",
+                "properties": {
+                    "summary": {"type": "STRING"},
+                    "activity": {"type": "BOOLEAN"},
+                    "objects": {
+                        "type": "ARRAY",
+                        "items": {"type": "STRING"},
+                    },
+                },
+                "required": ["summary", "activity"],
+            },
+        }
+        if (
+            self._disable_thinking
+            and _supports_thinking_budget_zero(target_model)
+            and target_model not in self._no_thinking_config_models
+        ):
+            gen_config["thinkingConfig"] = {"thinkingBudget": 0}
+
         payload = {
             "contents": [{"role": "user", "parts": parts}],
-            "generationConfig": {
-                "response_mime_type": "application/json",
-                "response_schema": {
-                    "type": "OBJECT",
-                    "properties": {
-                        "summary": {"type": "STRING"},
-                        "activity": {"type": "BOOLEAN"},
-                        "objects": {
-                            "type": "ARRAY",
-                            "items": {"type": "STRING"},
-                        },
-                    },
-                    "required": ["summary", "activity"],
-                },
-            },
+            "generationConfig": gen_config,
         }
 
         if enriched:
@@ -268,14 +376,16 @@ class GeminiClient:
         self, payload: dict[str, Any], timeout_seconds: float, model: str | None
     ) -> dict[str, Any]:
         """Shared authenticated transport, error classification, and usage logging."""
-        url = self._build_url(model=model)
+        target_model = model.strip() if model and model.strip() else self._model
+        url = self._build_url(model=target_model)
         session = await self._get_session()
         headers = {"Content-Type": "application/json", "x-goog-api-key": self._api_key}
         _LOGGER.debug(
             "Dispatching Gemini generateContent request: model=%s, timeout=%.1fs",
-            model or self._model,
+            target_model,
             timeout_seconds,
         )
+        payload_bytes = len(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
         start_time = time.monotonic()
         try:
             async with session.post(
@@ -289,15 +399,44 @@ class GeminiClient:
                 if status == 200:
                     raw_json = await resp.json()
                     usage = raw_json.get("usageMetadata", {}) if isinstance(raw_json, dict) else {}
+                    self._usage_stats.record_success(
+                        latency_seconds=latency,
+                        bytes_uploaded=payload_bytes,
+                        usage=usage,
+                    )
                     _LOGGER.debug(
-                        "Gemini response 200 in %.2fs: prompt_tokens=%s, candidates_tokens=%s, total_tokens=%s",
+                        "Gemini response 200 in %.2fs: prompt_tokens=%s, candidates_tokens=%s, thoughts_tokens=%s, cached_tokens=%s, total_tokens=%s",
                         latency,
                         usage.get("promptTokenCount"),
                         usage.get("candidatesTokenCount"),
+                        usage.get("thoughtsTokenCount"),
+                        usage.get("cachedContentTokenCount"),
                         usage.get("totalTokenCount"),
                     )
                     return raw_json
 
+                # Fail-safe fallback: if a model rejects thinkingConfig with HTTP 400,
+                # remember for this session and retry once without thinkingConfig.
+                gen_cfg = payload.get("generationConfig")
+                if status == 400 and isinstance(gen_cfg, dict) and "thinkingConfig" in gen_cfg:
+                    self._no_thinking_config_models.add(target_model)
+                    self._usage_stats.calls_retried_without_thinking += 1
+                    fallback_payload = {
+                        **payload,
+                        "generationConfig": {
+                            k: v for k, v in gen_cfg.items() if k != "thinkingConfig"
+                        },
+                    }
+                    _LOGGER.debug(
+                        "Model %s rejected thinkingConfig (HTTP 400); retrying without it",
+                        target_model,
+                    )
+                    return await self._request(fallback_payload, timeout_seconds, target_model)
+
+                self._usage_stats.record_failure(
+                    latency_seconds=latency,
+                    bytes_uploaded=payload_bytes,
+                )
                 retry_after_raw = resp.headers.get("Retry-After")
                 retry_delay = parse_retry_after(retry_after_raw)
                 _LOGGER.debug(
@@ -337,10 +476,18 @@ class GeminiClient:
                 )
 
         except TimeoutError as err:
+            self._usage_stats.record_failure(
+                latency_seconds=time.monotonic() - start_time,
+                bytes_uploaded=payload_bytes,
+            )
             raise AnalysisError(
                 "TIMEOUT", "Gemini request timed out", retryable=True, timeout_source="provider"
             ) from err
         except aiohttp.ClientError as err:
+            self._usage_stats.record_failure(
+                latency_seconds=time.monotonic() - start_time,
+                bytes_uploaded=payload_bytes,
+            )
             raise AnalysisError(
                 "NETWORK_ERROR", "Network error connecting to Gemini", retryable=True
             ) from err
@@ -501,40 +648,51 @@ class GeminiClient:
                 )
             parts.append({"text": f"=== End frames for {view.view_label} ==="})
 
-        payload = {
-            "contents": [{"role": "user", "parts": parts}],
-            "generationConfig": {
-                "response_mime_type": "application/json",
-                "response_schema": {
-                    "type": "OBJECT",
-                    "properties": {
-                        "narrative": {"type": "STRING"},
-                        "activity": {"type": "BOOLEAN"},
-                        "possible_cross_view_matches": {
-                            "type": "ARRAY",
-                            "items": {
-                                "type": "OBJECT",
-                                "properties": {
-                                    "description": {"type": "STRING"},
-                                    "evidence_refs": {
-                                        "type": "ARRAY",
-                                        "items": {"type": "STRING"},
-                                    },
-                                    "uncertainty": {"type": "STRING"},
-                                    "same_subject_confidence": {"type": "STRING"},
+        target_model = model.strip() if model and model.strip() else self._model
+        fusion_gen_config: dict[str, Any] = {
+            "temperature": DEFAULT_TEMPERATURE,
+            "maxOutputTokens": DEFAULT_FUSION_MAX_OUTPUT_TOKENS,
+            "response_mime_type": "application/json",
+            "response_schema": {
+                "type": "OBJECT",
+                "properties": {
+                    "narrative": {"type": "STRING"},
+                    "activity": {"type": "BOOLEAN"},
+                    "possible_cross_view_matches": {
+                        "type": "ARRAY",
+                        "items": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "description": {"type": "STRING"},
+                                "evidence_refs": {
+                                    "type": "ARRAY",
+                                    "items": {"type": "STRING"},
                                 },
-                                "required": [
-                                    "description",
-                                    "evidence_refs",
-                                    "uncertainty",
-                                    "same_subject_confidence",
-                                ],
+                                "uncertainty": {"type": "STRING"},
+                                "same_subject_confidence": {"type": "STRING"},
                             },
+                            "required": [
+                                "description",
+                                "evidence_refs",
+                                "uncertainty",
+                                "same_subject_confidence",
+                            ],
                         },
                     },
-                    "required": ["narrative", "activity", "possible_cross_view_matches"],
                 },
+                "required": ["narrative", "activity", "possible_cross_view_matches"],
             },
+        }
+        if (
+            self._disable_thinking
+            and _supports_thinking_budget_zero(target_model)
+            and target_model not in self._no_thinking_config_models
+        ):
+            fusion_gen_config["thinkingConfig"] = {"thinkingBudget": 0}
+
+        payload = {
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": fusion_gen_config,
         }
 
         raw_json = await self._request(payload, timeout_seconds, model)

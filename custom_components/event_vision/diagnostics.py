@@ -77,6 +77,7 @@ async def async_get_config_entry_diagnostics(
     job_store: AnalysisJobStore | None = entry_info.get("job_store")
     fusion_job_store: FusionJobStore | None = entry_info.get("fusion_job_store")
     coordinator: VisionCoordinator | None = entry_info.get("coordinator")
+    worker = entry_info.get("worker")
     frame_cache: FrameCache | None = entry_info.get("frame_cache")
 
     queue_stats: dict[str, Any] = {}
@@ -156,6 +157,11 @@ async def async_get_config_entry_diagnostics(
         "queue_stats": queue_stats,
         "fusion_queue_stats": fusion_queue_stats,
         "frame_cache": cache_stats,
+        "ai_efficiency": (
+            worker.get_efficiency_stats()
+            if worker and hasattr(worker, "get_efficiency_stats")
+            else {}
+        ),
         "profile_digest": profile_digest,
         "fusion_profile_digest": fusion_profile_digest,
         "provider_info": {
