@@ -442,6 +442,14 @@ class GeminiClient:
                         error_text = (await resp.text()).lower()
                     except Exception:
                         error_text = ""
+                    if error_text:
+                        # Diagnostic: Google's 400 bodies name the offending
+                        # field; without this the fallback choice is a guess.
+                        _LOGGER.warning(
+                            "Gemini 400 for model %s: %s",
+                            target_model,
+                            error_text[:300].replace("\n", " "),
+                        )
                 # A 400 body usually names the offending field. If it names
                 # thinking, strip thinking (branch below) and keep
                 # mediaResolution; if it names media, or names neither,
