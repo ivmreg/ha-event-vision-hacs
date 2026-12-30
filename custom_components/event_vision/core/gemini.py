@@ -436,11 +436,23 @@ class GeminiClient:
                 # control) would stay in place failing every call, since
                 # 400 is otherwise classified non-retryable below.
                 gen_cfg = payload.get("generationConfig")
+                error_text = ""
+                if status == 400:
+                    try:
+                        error_text = (await resp.text()).lower()
+                    except Exception:
+                        error_text = ""
+                # A 400 body usually names the offending field. If it names
+                # thinking, strip thinking (branch below) and keep
+                # mediaResolution; if it names media, or names neither,
+                # strip media first. Stripping is payload-driven, not
+                # session-driven: if the first strip guessed wrong, the
+                # recursive retry still has the other fallback available.
                 if (
                     status == 400
                     and isinstance(gen_cfg, dict)
                     and "mediaResolution" in gen_cfg
-                    and target_model not in self._no_media_resolution_models
+                    and ("media" in error_text or "thinking" not in error_text)
                 ):
                     self._no_media_resolution_models.add(target_model)
                     self._usage_stats.calls_retried_without_media_resolution += 1
