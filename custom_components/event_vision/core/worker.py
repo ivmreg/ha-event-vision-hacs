@@ -207,7 +207,7 @@ class AnalysisWorker:
         concurrency: int = 1,
         poll_interval_seconds: float = 3.0,
         prompt_instructions: str | None = None,
-        model: str = "gemini-flash-lite-latest",
+        model: str = "gemini-3.5-flash-lite",
         max_frames: int = DEFAULT_MAX_FRAMES,
         sampling_policy: str = DEFAULT_SAMPLING_POLICY,
         job_deadline: float = DEFAULT_JOB_DEADLINE,
@@ -1137,7 +1137,7 @@ class AnalysisWorker:
         job_model = (
             self._gemini.model
             if self._gemini and isinstance(getattr(self._gemini, "model", None), str)
-            else (self._model if isinstance(self._model, str) else "gemini-flash-lite-latest")
+            else (self._model if isinstance(self._model, str) else "gemini-3.5-flash-lite")
         )
         if job.profile_payload:
             try:
