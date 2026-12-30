@@ -61,7 +61,7 @@ class VisionCoordinator:
         worker: AnalysisWorker,
         recording_api: RecordingConsumerAPI,
         auto_analyze: bool = True,
-        model: str = "gemini-flash-lite-latest",
+        model: str = "gemini-3.5-flash-lite",
         prompt_instructions: str | None = None,
         max_frames: int = DEFAULT_MAX_FRAMES,
         sampling_policy: str = DEFAULT_SAMPLING_POLICY,

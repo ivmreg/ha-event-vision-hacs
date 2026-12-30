@@ -29,6 +29,7 @@ from ..const import (
     DEFAULT_FUSION_MAX_OUTPUT_TOKENS,
     DEFAULT_FUSION_PROMPT,
     DEFAULT_MAX_OUTPUT_TOKENS,
+    DEFAULT_MEDIA_RESOLUTION,
     DEFAULT_MODEL,
     DEFAULT_TEMPERATURE,
     GENERIC_MEDIA_PROMPT,
@@ -128,7 +129,16 @@ def _supports_thinking_budget_zero(model_name: str) -> bool:
     m = (model_name or "").strip().lower()
     if m.startswith("models/"):
         m = m[len("models/") :]
-    return m.startswith("gemini-2.5-flash") or m in (
+    if m.startswith("gemini-2.5-flash"):
+        return True
+    if m.startswith("gemini-3") and "flash" in m:
+        # Gemini 3 / 3.1 / 3.5 Flash and Flash-Lite checkpoints accept
+        # thinkingBudget=0 (verified live on gemini-3.5-flash-lite:
+        # thoughtsTokenCount stays 0). Pinned names must be listed here,
+        # not just the rolling -latest aliases, or pinning the model
+        # would silently lose thinking suppression.
+        return True
+    return m in (
         "gemini-flash-lite-latest",
         "gemini-flash-latest",
     )
@@ -142,6 +152,7 @@ class GeminiUsageStats:
         self.calls_succeeded = 0
         self.calls_failed = 0
         self.calls_retried_without_thinking = 0
+        self.calls_retried_without_media_resolution = 0
         self.prompt_tokens = 0
         self.candidates_tokens = 0
         self.thoughts_tokens = 0
@@ -192,6 +203,7 @@ class GeminiUsageStats:
             "calls_succeeded": self.calls_succeeded,
             "calls_failed": self.calls_failed,
             "calls_retried_without_thinking": self.calls_retried_without_thinking,
+            "calls_retried_without_media_resolution": self.calls_retried_without_media_resolution,
             "prompt_tokens": self.prompt_tokens,
             "candidates_tokens": self.candidates_tokens,
             "thoughts_tokens": self.thoughts_tokens,
@@ -254,6 +266,7 @@ class GeminiClient:
         self._own_session = session is None
         self._disable_thinking = bool(disable_thinking)
         self._no_thinking_config_models: set[str] = set()
+        self._no_media_resolution_models: set[str] = set()
         self._usage_stats = GeminiUsageStats()
 
     def get_usage_stats(self) -> dict[str, Any]:
@@ -337,6 +350,7 @@ class GeminiClient:
         gen_config: dict[str, Any] = {
             "temperature": DEFAULT_TEMPERATURE,
             "maxOutputTokens": DEFAULT_MAX_OUTPUT_TOKENS,
+            "mediaResolution": DEFAULT_MEDIA_RESOLUTION,
             "response_mime_type": "application/json",
             "response_schema": {
                 "type": "OBJECT",
@@ -415,9 +429,35 @@ class GeminiClient:
                     )
                     return raw_json
 
-                # Fail-safe fallback: if a model rejects thinkingConfig with HTTP 400,
-                # remember for this session and retry once without thinkingConfig.
+                # Fail-safe fallbacks on HTTP 400, most specific first.
+                # mediaResolution is checked BEFORE thinkingConfig: without
+                # this ordering, a mediaResolution rejection would be masked
+                # as a thinking failure and mediaResolution (the cost
+                # control) would stay in place failing every call, since
+                # 400 is otherwise classified non-retryable below.
                 gen_cfg = payload.get("generationConfig")
+                if (
+                    status == 400
+                    and isinstance(gen_cfg, dict)
+                    and "mediaResolution" in gen_cfg
+                    and target_model not in self._no_media_resolution_models
+                ):
+                    self._no_media_resolution_models.add(target_model)
+                    self._usage_stats.calls_retried_without_media_resolution += 1
+                    fallback_payload = {
+                        **payload,
+                        "generationConfig": {
+                            k: v for k, v in gen_cfg.items() if k != "mediaResolution"
+                        },
+                    }
+                    _LOGGER.debug(
+                        "Model %s rejected mediaResolution (HTTP 400); retrying without it",
+                        target_model,
+                    )
+                    return await self._request(fallback_payload, timeout_seconds, target_model)
+
+                # If a model rejects thinkingConfig with HTTP 400, remember
+                # for this session and retry once without thinkingConfig.
                 if status == 400 and isinstance(gen_cfg, dict) and "thinkingConfig" in gen_cfg:
                     self._no_thinking_config_models.add(target_model)
                     self._usage_stats.calls_retried_without_thinking += 1
@@ -652,6 +692,7 @@ class GeminiClient:
         fusion_gen_config: dict[str, Any] = {
             "temperature": DEFAULT_TEMPERATURE,
             "maxOutputTokens": DEFAULT_FUSION_MAX_OUTPUT_TOKENS,
+            "mediaResolution": DEFAULT_MEDIA_RESOLUTION,
             "response_mime_type": "application/json",
             "response_schema": {
                 "type": "OBJECT",

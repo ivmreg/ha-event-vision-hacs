@@ -26,7 +26,7 @@ CONF_MAX_ATTEMPTS = "max_attempts"
 CONF_ENABLE_DEBUG_LOGGING = "enable_debug_logging"
 
 # Default configuration values
-DEFAULT_MODEL = "gemini-flash-lite-latest"
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_CONCURRENCY = 1
 DEFAULT_AUTO_ANALYZE = True
 DEFAULT_PROMPT_INSTRUCTIONS = ""
@@ -85,11 +85,22 @@ MAX_RETRY_AFTER_SECONDS = 300.0
 MAX_IMAGE_SOURCE_BYTES = 10 * 1024 * 1024  # 10 MB limit on raw media files
 MAX_IMAGE_DIMENSION = 4096  # Max width / height bound
 
-# AI call efficiency defaults (aligned to Gemini 768x768 single-tile billing)
+# AI call efficiency defaults. Frame size is capped at 768px for upload
+# bandwidth and detail; per-image billing on Gemini 3+ is governed by
+# DEFAULT_MEDIA_RESOLUTION above, not by pixel tiles.
 DEFAULT_MAX_FRAME_DIMENSION = 768
 DEFAULT_JPEG_QSCALE = 5
 DEFAULT_STILL_JPEG_QUALITY = 82
 DEFAULT_FRAME_DEDUP_MAE_THRESHOLD = 0.015
+# Gemini 3+ bills images by media_resolution, not by pixel tiles:
+# LOW = 280, MEDIUM = 560, HIGH (API default) = 1,120 tokens per image.
+# MEDIUM halves the dominant input cost vs the default while retaining
+# enough detail for parcels, clothing colours and vehicle types.
+MEDIA_RESOLUTION_LOW = "MEDIA_RESOLUTION_LOW"
+MEDIA_RESOLUTION_MEDIUM = "MEDIA_RESOLUTION_MEDIUM"
+MEDIA_RESOLUTION_HIGH = "MEDIA_RESOLUTION_HIGH"
+DEFAULT_MEDIA_RESOLUTION = MEDIA_RESOLUTION_MEDIUM
+
 DEFAULT_TEMPERATURE = 0.2
 DEFAULT_MAX_OUTPUT_TOKENS = 512
 DEFAULT_FUSION_MAX_OUTPUT_TOKENS = 1024
